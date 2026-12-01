@@ -40,7 +40,8 @@ reports them as unchecked rather than failing when it is not.
 ## Subcommands
 
 ```
-index.py build    <urls-file>         [-o index.json] [--name NAME] [-j JOBS] [--reuse INDEX]
+index.py build    <urls-file>         [-o index.json] [--name NAME] [-j JOBS]
+                                      [--reuse INDEX] [--allow-empty]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
 index.py add      <index.json> [<url>...] [--from-file FILE]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -72,6 +73,10 @@ A line whose `sha256:` digest and URL match one of its versions reuses that
 entry and its icon instead of downloading and verifying the package again;
 every other line is built as usual. If `INDEX` cannot be read or has another
 `schemaVersion`, every package is rebuilt. Ignored with `--fetch all`.
+
+An empty URL list is an error by default so a typo'd or truncated file can't
+publish an empty catalog. Pass `--allow-empty` to write an index with
+`"packages": []`, e.g. for a catalog with nothing published yet.
 
 ### `add` — merge new versions into an existing index
 
