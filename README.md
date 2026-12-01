@@ -40,7 +40,7 @@ reports them as unchecked rather than failing when it is not.
 ## Subcommands
 
 ```
-index.py build    <urls-file>         [-o index.json] [--name NAME]
+index.py build    <urls-file>         [-o index.json] [--name NAME] [-j JOBS]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
 index.py add      <index.json> [<url>...] [--from-file FILE]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -62,6 +62,9 @@ index.py validate-includes <includes.json>   [--self-url URL] [--index-url URL]
 
 `--name` falls back to the `name` field of `./logos-repo.json` if present,
 then to `"unknown"`.
+
+`-j/--jobs` sets how many packages are downloaded and verified concurrently
+(default 8). The output does not depend on it.
 
 ### `add` — merge new versions into an existing index
 

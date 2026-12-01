@@ -74,6 +74,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 # How long to wait for a single socket read while downloading a .lgx
@@ -83,6 +84,8 @@ from datetime import datetime, timezone
 # slow links but short enough that a dead URL doesn't hang the
 # script forever.
 DOWNLOAD_TIMEOUT_SECONDS = 60
+
+DEFAULT_BUILD_JOBS = 8
 
 
 class FetchError(Exception):
@@ -466,7 +469,10 @@ def emit_icon_sidecar(
     dest = icons_dir / f"{digest}.png"
     # Content-addressed: identical bytes are already published.
     if not dest.exists():
-        dest.write_bytes(data)
+        fd, tmp = tempfile.mkstemp(dir=icons_dir, suffix=".png.tmp")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
         info(f"published icon {dest.name} ({len(data)} bytes)")
 
     # Relative to the index, so re-mirroring a catalog is a base-URL swap.
@@ -630,7 +636,9 @@ def resolve_lgx(
     # Disambiguate filenames so two URLs ending in the same basename
     # don't collide in workdir. The lgx file itself is opaque; the name
     # we pick is just a working handle.
-    lgx_path = workdir / f"pkg-{len(list(workdir.iterdir())):04d}.lgx"
+    fd, name = tempfile.mkstemp(dir=workdir, prefix="pkg-", suffix=".lgx")
+    os.close(fd)
+    lgx_path = pathlib.Path(name)
     last_modified = download(url, lgx_path)
     return lgx_path, iso_from_http_date(last_modified)
 
@@ -650,7 +658,11 @@ def fetch_entry(
     `version_entry_from_lgx` stays one code path regardless of where
     the bytes came from."""
     lgx_path, released_at = resolve_lgx(url, local_path, fetch_mode, workdir)
-    return version_entry_from_lgx(url, lgx_path, released_at, icons_dir, icons_rel)
+    try:
+        return version_entry_from_lgx(url, lgx_path, released_at, icons_dir, icons_rel)
+    finally:
+        if lgx_path.parent == workdir:
+            lgx_path.unlink(missing_ok=True)
 
 
 # ── index mutation helpers ───────────────────────────────────────────────
@@ -808,18 +820,23 @@ def cmd_build(args: argparse.Namespace) -> int:
     icons_dir = resolve_icons_dir(args)
     with tempfile.TemporaryDirectory(prefix="logos-index-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
-        for url, local_path, urls in pairs:
+
+        def fetch(pair: tuple[str, str | None, list[str]]) -> tuple[str, dict]:
+            url, local_path, _ = pair
+            return fetch_entry(url, local_path, args.fetch, workdir,
+                               icons_dir, args.icons_dir)
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            results = pool.map(fetch, pairs)
             try:
-                name, entry = fetch_entry(url, local_path, args.fetch, workdir,
-                                          icons_dir, args.icons_dir)
+                for (_, _, urls), (name, entry) in zip(pairs, results):
+                    entry["urls"] = urls
+                    merge_version(index, name, entry)
             except FetchError as exc:
                 # Single-package failure aborts the build (locked
                 # policy: a bad input is not silently dropped).
+                pool.shutdown(wait=True, cancel_futures=True)
                 die(str(exc))
-
-            entry["urls"] = urls
-
-            merge_version(index, name, entry)
 
     sort_versions(index)
     out = pathlib.Path(args.output)
@@ -1423,6 +1440,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 # ── argparse wiring ──────────────────────────────────────────────────────
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="index.py",
@@ -1470,6 +1494,11 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--name", default=None,
                     help="repositoryName for the header (default: read from "
                          "./logos-repo.json, fallback to 'unknown')")
+    pb.add_argument("-j", "--jobs", type=_positive_int,
+                    default=DEFAULT_BUILD_JOBS,
+                    help="packages to download and verify concurrently; "
+                         "output is identical for any value "
+                         f"[default: {DEFAULT_BUILD_JOBS}]")
     _add_pair_flags(pb)
     pb.set_defaults(func=cmd_build)
 
