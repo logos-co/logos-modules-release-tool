@@ -15,6 +15,7 @@
 #
 # Usage:
 #   ./index.py build    <urls-file>         [-o index.json] [--name NAME]
+#                                           [-j JOBS] [--reuse INDEX]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
 #   ./index.py add      <index.json> [<url>...] [--from-file FILE]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -35,7 +36,8 @@
 # catalog some of its packages. This is where it gets caught.
 #
 # Input file format (urls-file / --from-file / --pairs-file): one entry
-# per line, `[logos:<network>:<cid> ...] <url> [<local-path>]` (whitespace-separated).
+# per line, `[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`
+# (whitespace-separated).
 # Blank lines and `#` comments are ignored.
 #
 # Fetch modes (build / add / validate --full):
@@ -259,6 +261,11 @@ def resolve_repo_name(cli_name: str | None) -> str:
 
 # ── URL list parsing ─────────────────────────────────────────────────────
 
+def is_sha256_hex(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def read_url_pairs(
     path: pathlib.Path,
     digests: dict[str, str] | None = None,
@@ -290,18 +297,19 @@ def read_url_pairs(
             continue
 
         digest = None
-        if line.startswith("sha256:"):
-            toks = line.split(None, 1)
-            digest = toks[0][len("sha256:"):].lower()
-            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                die(f"{path}: {toks[0]} is not sha256:<64 hex digits>")
-            if len(toks) < 2:
-                die(f"{path}: no downloadable URL after {toks[0]}")
-            line = toks[1]
-
         storage_urls = []
-        while line.startswith("logos:"):
+        while line.startswith(("logos:", "sha256:")):
             toks = line.split(None, 1)
+            if toks[0].startswith("sha256:"):
+                if digest is not None:
+                    die(f"{path}: more than one sha256: token before the URL")
+                digest = toks[0][len("sha256:"):].lower()
+                if not is_sha256_hex(digest):
+                    die(f"{path}: {toks[0]} is not sha256:<64 hex digits>")
+                if len(toks) < 2:
+                    die(f"{path}: no downloadable URL after {toks[0]}")
+                line = toks[1]
+                continue
             network, _, cid = toks[0][len("logos:"):].partition(":")
 
             if not network or not cid:
@@ -841,13 +849,16 @@ class ReuseCache:
     """Version entries of a previously built index, keyed by (url, sha256).
 
     An entry is reused only when the current input line carries the same
-    url and `sha256:` digest, i.e. the exact bytes it was built from."""
+    url and `sha256:` digest, i.e. the exact bytes it was built from.
+    INDEX itself is trusted: a reused entry's manifest and signature are
+    copied from it, not re-derived from the package."""
 
     def __init__(self, source: str, workdir: pathlib.Path) -> None:
         self.source = source
         self.entries: dict[tuple[str, str], dict] = {}
+        self.has_icons = False
         try:
-            if source.startswith(("https://", "http://")):
+            if source.startswith("https://"):
                 local = workdir / "reuse-index.json"
                 download(source, local)
             else:
@@ -856,19 +867,34 @@ class ReuseCache:
         except (FetchError, OSError, ValueError) as exc:
             warn(f"--reuse {source}: {exc}; rebuilding every package")
             return
-        if doc.get("schemaVersion") != SCHEMA_VERSION:
-            warn(f"--reuse {source}: schemaVersion {doc.get('schemaVersion')!r} "
-                 f"!= {SCHEMA_VERSION}; rebuilding every package")
+        if not isinstance(doc, dict) or doc.get("schemaVersion") != SCHEMA_VERSION:
+            got = doc.get("schemaVersion") if isinstance(doc, dict) else None
+            warn(f"--reuse {source}: schemaVersion {got!r} != {SCHEMA_VERSION}; "
+                 f"rebuilding every package")
             return
-        for pkg in doc.get("packages", []):
-            for v in pkg.get("versions", []):
-                if isinstance(v, dict) and v.get("url") and v.get("sha256"):
+        packages = doc.get("packages")
+        for pkg in packages if isinstance(packages, list) else []:
+            if not isinstance(pkg, dict) or not isinstance(pkg.get("versions"), list):
+                continue
+            for v in pkg["versions"]:
+                if self._usable(pkg.get("name"), v):
                     self.entries[(v["url"], v["sha256"])] = v
-        # Built without --no-icons, so a missing `icon` means a non-PNG one.
+        # Built without --no-icons, so a missing `icon` may mean a non-PNG one.
         self.has_icons = any("icon" in v for v in self.entries.values())
 
+    @staticmethod
+    def _usable(pkg_name: object, v: object) -> bool:
+        if not isinstance(v, dict):
+            return False
+        manifest = v.get("manifest")
+        return (isinstance(v.get("url"), str) and is_sha256_hex(v.get("sha256"))
+                and isinstance(v.get("rootHash"), str) and v["rootHash"] != ""
+                and isinstance(manifest, dict)
+                and manifest.get("name") == pkg_name and isinstance(pkg_name, str)
+                and isinstance(manifest.get("version"), str) and manifest["version"] != "")
+
     def _icon_bytes(self, rel: str, workdir: pathlib.Path) -> bytes:
-        if self.source.startswith(("https://", "http://")):
+        if self.source.startswith("https://"):
             fd, name = tempfile.mkstemp(dir=workdir, suffix=".png")
             os.close(fd)
             tmp = pathlib.Path(name)
@@ -878,6 +904,13 @@ class ReuseCache:
             finally:
                 tmp.unlink(missing_ok=True)
         return (pathlib.Path(self.source).parent / rel).read_bytes()
+
+    @staticmethod
+    def _safe_rel(rel: object) -> bool:
+        if not isinstance(rel, str) or not rel or "\\" in rel or ":" in rel:
+            return False
+        parts = rel.split("/")
+        return parts[0] != "" and ".." not in parts
 
     def lookup(
         self,
@@ -894,16 +927,19 @@ class ReuseCache:
         if cached is None:
             return None
         entry = json.loads(json.dumps(cached))
-        manifest = entry.get("manifest") or {}
-        name = manifest.get("name")
-        if not name:
-            return None
-
+        manifest = entry["manifest"]
         icon = entry.get("icon")
+        manifest_icon = manifest.get("icon")
+
         if icons_dir is None:
             entry.pop("icon", None)
-        elif manifest.get("icon") and (icon is not None or not self.has_icons):
-            if not isinstance(icon, dict) or not icon.get("path") or not icon.get("sha256"):
+        elif icon is None and manifest_icon:
+            # A full build publishes no icon only for a non-PNG one.
+            if not self.has_icons or str(manifest_icon).lower().endswith(".png"):
+                return None
+        elif icon is not None:
+            if not isinstance(icon, dict) or not self._safe_rel(icon.get("path")) \
+                    or not is_sha256_hex(icon.get("sha256")):
                 return None
             dest = icons_dir / f"{icon['sha256']}.png"
             try:
@@ -917,7 +953,7 @@ class ReuseCache:
                 return None
             entry["icon"] = publish_icon(data, icons_dir, icons_rel)
         info(f"reusing {url}")
-        return name, entry
+        return manifest["name"], entry
 
 
 def cmd_build(args: argparse.Namespace) -> int:
@@ -926,6 +962,10 @@ def cmd_build(args: argparse.Namespace) -> int:
     urls_file = pathlib.Path(args.urls_file)
     if not urls_file.exists():
         die(f"urls file not found: {urls_file}")
+    if args.reuse and args.reuse.startswith("http://"):
+        die("--reuse: plain http:// is not accepted; use https:// or a local path")
+    if args.reuse and args.reuse.startswith("https://") and args.fetch == "none":
+        die("--reuse with a URL needs network access, which --fetch none forbids")
     digests: dict[str, str] = {}
     pairs = merge_cli_pairs(read_url_pairs(urls_file, digests), args.with_local)
     if not pairs:
@@ -941,7 +981,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     icons_dir = resolve_icons_dir(args)
     with tempfile.TemporaryDirectory(prefix="logos-index-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
-        cache = ReuseCache(args.reuse, workdir) if args.reuse else None
+        cache = ReuseCache(args.reuse, workdir) \
+            if args.reuse and args.fetch != "all" else None
 
         def fetch(pair: tuple[str, str | None, list[str]]) -> tuple[str, dict, bool]:
             url, local_path, _ = pair
@@ -950,8 +991,13 @@ def cmd_build(args: argparse.Namespace) -> int:
                                    icons_dir, args.icons_dir)
                 if hit is not None:
                     return (*hit, True)
-            return (*fetch_entry(url, local_path, args.fetch, workdir,
-                                 icons_dir, args.icons_dir), False)
+            name, entry = fetch_entry(url, local_path, args.fetch, workdir,
+                                      icons_dir, args.icons_dir)
+            expected = digests.get(url)
+            if expected is not None and entry["sha256"] != expected:
+                raise FetchError(f"{url}: sha256 {entry['sha256']} does not match "
+                                 f"the declared sha256:{expected}")
+            return name, entry, False
 
         reused = 0
 
@@ -1614,7 +1660,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb = sub.add_parser("build", help="full rebuild from a URL-list file")
     pb.add_argument("urls_file",
                     help="text file with one entry per line: "
-                         "`[logos:<network>:<cid> ...] <url> [<local-path>]` "
+                         "`[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]` "
                          "(whitespace-separated). "
                          "Blank lines + `#` comments ignored.")
     pb.add_argument("--icons-dir", default="icons",
@@ -1635,10 +1681,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "output is identical for any value "
                          f"[default: {DEFAULT_BUILD_JOBS}]")
     pb.add_argument("--reuse", default=None, metavar="INDEX",
-                    help="previous index.json (path or URL): reuse the entry "
-                         "and icon of every line whose `sha256:` digest and "
-                         "url match one of its versions, instead of "
-                         "downloading and verifying that package again")
+                    help="previous index.json (path or https URL), trusted: "
+                         "reuse the entry and icon of every line whose "
+                         "`sha256:` digest and url match one of its versions, "
+                         "instead of downloading and verifying that package "
+                         "again. Ignored with --fetch all")
     _add_pair_flags(pb)
     pb.set_defaults(func=cmd_build)
 
@@ -1656,7 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "--from-file or --with-local)")
     pa.add_argument("--from-file", default=None,
                     help="read additional URLs from this file (lines are "
-                         "`[logos:<network>:<cid> ...] <url> [<local-path>]`)")
+                         "`[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`)")
     _add_pair_flags(pa)
     pa.set_defaults(func=cmd_add)
 

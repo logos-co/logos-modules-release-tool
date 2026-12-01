@@ -262,6 +262,14 @@ class TestReadUrlPairs(unittest.TestCase):
         with self.assertRaises(SystemExit):
             read_line(f"sha256:abc {LGX_URL}")
 
+    def test_a_digest_may_follow_the_cids(self):
+        self.assertEqual(read_line(f"{CID_URL} sha256:{'0' * 64} {LGX_URL}"),
+                         [(LGX_URL, None, [CID_URL, LGX_URL])])
+
+    def test_two_digests_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            read_line(f"sha256:{'0' * 64} sha256:{'1' * 64} {LGX_URL}")
+
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"icon"
 PNG_SHA = hashlib.sha256(PNG).hexdigest()
@@ -273,7 +281,7 @@ def cached_entry(icon: bool = True, manifest_icon: str | None = "icon.png") -> d
     if manifest_icon:
         manifest["icon"] = manifest_icon
     entry = {"releasedAt": "2026-01-01T00:00:00Z", "url": LGX_URL,
-             "sha256": LGX_SHA, "manifest": manifest}
+             "sha256": LGX_SHA, "rootHash": "r", "manifest": manifest}
     if icon:
         entry["icon"] = {"path": f"{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)}
     return entry
@@ -292,9 +300,12 @@ class TestReuseCache(unittest.TestCase):
         self._tmp.cleanup()
 
     def cache(self, *entries: dict, schema: int = index.SCHEMA_VERSION):
+        return self.cache_doc({"schemaVersion": schema, "packages": [
+            {"name": "demo_module", "versions": list(entries)}]})
+
+    def cache_doc(self, doc: object):
         prev = self.dir / "prev" / "index.json"
-        prev.write_text(json.dumps({"schemaVersion": schema, "packages": [
-            {"name": "demo_module", "versions": list(entries)}]}))
+        prev.write_text(json.dumps(doc))
         return index.ReuseCache(str(prev), self.dir)
 
     def lookup(self, cache, digest: str | None = LGX_SHA, icons: bool = True):
@@ -332,6 +343,34 @@ class TestReuseCache(unittest.TestCase):
 
     def test_an_index_built_without_icons_is_a_miss_for_a_package_with_one(self):
         self.assertIsNone(self.lookup(self.cache(cached_entry(icon=False))))
+
+    def test_a_missing_png_icon_is_a_miss_even_when_others_have_icons(self):
+        other = dict(cached_entry(), url="https://example.com/other.lgx")
+        self.assertIsNone(self.lookup(self.cache(cached_entry(icon=False), other)))
+
+    def test_malformed_indexes_disable_reuse_without_crashing(self):
+        for doc in ([], {"schemaVersion": index.SCHEMA_VERSION, "packages": None},
+                    {"schemaVersion": index.SCHEMA_VERSION, "packages": [None, {"versions": 3}]}):
+            self.assertIsNone(self.lookup(self.cache_doc(doc)))
+
+    def test_an_entry_without_root_hash_or_version_is_not_reused(self):
+        no_root = cached_entry()
+        del no_root["rootHash"]
+        no_version = cached_entry()
+        del no_version["manifest"]["version"]
+        self.assertIsNone(self.lookup(self.cache(no_root)))
+        self.assertIsNone(self.lookup(self.cache(no_version)))
+
+    def test_an_entry_filed_under_another_package_is_not_reused(self):
+        entry = cached_entry()
+        entry["manifest"]["name"] = "other_module"
+        self.assertIsNone(self.lookup(self.cache(entry)))
+
+    def test_an_icon_path_outside_the_index_is_a_miss(self):
+        for path in ("../x.png", "/etc/x.png", "https://evil.example/x.png"):
+            entry = cached_entry()
+            entry["icon"]["path"] = path
+            self.assertIsNone(self.lookup(self.cache(entry)))
 
 
 if __name__ == "__main__":
