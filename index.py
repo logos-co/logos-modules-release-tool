@@ -15,6 +15,7 @@
 #
 # Usage:
 #   ./index.py build    <urls-file>         [-o index.json] [--name NAME]
+#                                           [-j JOBS] [--reuse INDEX]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
 #   ./index.py add      <index.json> [<url>...] [--from-file FILE]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -35,8 +36,8 @@
 # catalog some of its packages. This is where it gets caught.
 #
 # Input file format (urls-file / --from-file / --pairs-file): one entry
-# per line, `[logos:<network>:<cid> ...] <url> [<local-path>]` (whitespace-separated).
-# Blank lines and `#` comments are ignored.
+# per line, `[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`
+# (whitespace-separated). Blank lines and `#` comments are ignored.
 #
 # Fetch modes (build / add / validate --full):
 #   --fetch missing  default — use the paired local file if one was
@@ -67,13 +68,16 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 # How long to wait for a single socket read while downloading a .lgx
@@ -83,6 +87,8 @@ from datetime import datetime, timezone
 # slow links but short enough that a dead URL doesn't hang the
 # script forever.
 DOWNLOAD_TIMEOUT_SECONDS = 60
+
+DEFAULT_BUILD_JOBS = 8
 
 
 class FetchError(Exception):
@@ -254,15 +260,29 @@ def resolve_repo_name(cli_name: str | None) -> str:
 
 # ── URL list parsing ─────────────────────────────────────────────────────
 
-def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]]:
-    """One entry per line: `[logos:<network>:<cid> ...] <url> [<local-path>]`.
+def is_sha256_hex(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def read_url_pairs(
+    path: pathlib.Path,
+    digests: dict[str, str] | None = None,
+) -> list[tuple[str, str | None, list[str]]]:
+    """One entry per line:
+    `[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`.
     Blank lines and `#` comments are ignored; an inline ` #...` trailing
     comment is stripped too — common shell-style file convention.
 
     Returns a list of (url, local_path, urls) tuples in file order, with
     `urls` holding the `logos:` sources (if any) then `url`, and
     `local_path = None` for URL-only lines. Backwards-compatible with
-    the historical `<url> [<local-path>]` files."""
+    the historical `<url> [<local-path>]` files.
+
+    The optional `sha256:<hex>` token gives the expected digest of the
+    file at `url`. When `digests` is supplied it is populated with
+    `url -> hex` for every line that carries one; otherwise the token is
+    validated and ignored."""
     pairs: list[tuple[str, str | None, list[str]]] = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         # Strip an inline comment if present, but only when preceded by
@@ -276,9 +296,21 @@ def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]
         if not line or line.startswith("#"):
             continue
 
+        digest: str | None = None
         storage_urls = []
-        while line.startswith("logos:"):
+        while line.startswith(("logos:", "sha256:")):
             toks = line.split(None, 1)
+            if toks[0].startswith("sha256:"):
+                if digest is not None:
+                    die(f"{path}: more than one sha256: token before the URL")
+                digest = toks[0][len("sha256:"):].lower()
+                if not is_sha256_hex(digest):
+                    die(f"{path}: {toks[0]} is not sha256:<64 hex digits>")
+                if len(toks) < 2:
+                    die(f"{path}: no downloadable URL after {toks[0]}")
+                line = toks[1]
+                continue
+
             network, _, cid = toks[0][len("logos:"):].partition(":")
 
             if not network or not cid:
@@ -296,6 +328,8 @@ def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]
         local_path = toks[1].strip() if len(toks) > 1 else None
         urls = storage_urls + [url]
         pairs.append((url, local_path, urls))
+        if digest is not None and digests is not None:
+            digests[url] = digest
     return pairs
 
 
@@ -428,21 +462,50 @@ def emit_icon_sidecar(
     if not icon_rel or icons_dir is None:
         return None
 
-    # `lgx extract` (no -v) unpacks every variant into <out>/<variant>/, and
-    # root-level assets/ is emitted alongside each one — so the icon is at
-    # <out>/<any-variant>/<icon_rel> regardless of variant naming, which we
-    # cannot know from the manifest alone for a QML-only ui_qml package.
+    # Extraction order (fastest to broadest):
+    #   1. `lgx extract --assets-only` when `icon_rel` is under `assets/`
+    #      (0.4.0+ packages): extracts only root `assets/` into `<out>/assets/`
+    #      without unpacking any platform binaries.
+    #   2. `lgx extract -v <variant>` when `manifest.main` names a variant
+    #      (legacy pre-0.4.0 icons inside a variant, or older `lgx` binaries
+    #      without `--assets-only`): avoids unpacking all 4+ platform binaries.
+    #   3. Full `lgx extract` fallback if neither of the above found the icon.
+    preferred_variant: str | None = None
+    main_map = manifest.get("main")
+    if isinstance(main_map, dict):
+        variant_names = sorted(k for k in main_map if isinstance(k, str) and k)
+        if variant_names:
+            preferred_variant = variant_names[0]
+
     with tempfile.TemporaryDirectory(prefix="logos-icon-") as td:
         out = pathlib.Path(td)
-        try:
-            lgx_run("extract", str(lgx_path), "-o", str(out))
-        except RuntimeError as exc:
-            raise FetchError(
-                f"{lgx_path.name}: `lgx extract` failed while recovering "
-                f"icon '{icon_rel}': {exc}"
-            ) from exc
+        found: list[pathlib.Path] = []
+        if icon_rel.startswith("assets/"):
+            try:
+                lgx_run("extract", str(lgx_path), "--assets-only", "-o", str(out))
+                candidate = out / icon_rel
+                if candidate.is_file() and candidate.resolve().is_relative_to(out.resolve()):
+                    found = [candidate]
+            except RuntimeError:
+                found = []
 
-        found = sorted(out.glob(f"*/{icon_rel}"))
+        if not found and preferred_variant is not None:
+            try:
+                lgx_run("extract", str(lgx_path), "-v", preferred_variant, "-o", str(out))
+                found = sorted(out.glob(f"*/{icon_rel}"))
+            except RuntimeError:
+                found = []
+
+        if not found:
+            try:
+                lgx_run("extract", str(lgx_path), "-o", str(out))
+            except RuntimeError as exc:
+                raise FetchError(
+                    f"{lgx_path.name}: `lgx extract` failed while recovering "
+                    f"icon '{icon_rel}': {exc}"
+                ) from exc
+            found = sorted(out.glob(f"*/{icon_rel}"))
+
         if not found:
             raise FetchError(
                 f"{lgx_path.name}: manifest icon '{icon_rel}' is not present "
@@ -461,12 +524,26 @@ def emit_icon_sidecar(
              "(clients will show a monogram)" % (lgx_path.name, icon_rel))
         return None
 
+    return publish_icon(data, icons_dir, icons_rel)
+
+
+def publish_icon(data: bytes, icons_dir: pathlib.Path, icons_rel: str) -> dict:
+    """Write icon bytes atomically to `icons_dir/<sha256>.png` and return
+    the entry's `icon` object. Content-addressed: identical bytes are
+    already published."""
     digest = hashlib.sha256(data).hexdigest()
     icons_dir.mkdir(parents=True, exist_ok=True)
     dest = icons_dir / f"{digest}.png"
-    # Content-addressed: identical bytes are already published.
     if not dest.exists():
-        dest.write_bytes(data)
+        fd, tmp = tempfile.mkstemp(dir=icons_dir, suffix=".png.tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dest)
+        except BaseException:
+            pathlib.Path(tmp).unlink(missing_ok=True)
+            raise
         info(f"published icon {dest.name} ({len(data)} bytes)")
 
     # Relative to the index, so re-mirroring a catalog is a base-URL swap.
@@ -477,6 +554,18 @@ def emit_icon_sidecar(
         "sha256": digest,
         "size": len(data),
     }
+
+
+def file_sha256_and_size(path: pathlib.Path) -> tuple[str, int]:
+    """Stream-hash a file in 1 MiB chunks so large `.lgx` archives (hundreds
+    of MB) don't spike Python heap usage, especially under concurrent builds."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
 
 
 def version_entry_from_lgx(
@@ -537,9 +626,7 @@ def version_entry_from_lgx(
         except json.JSONDecodeError as exc:
             raise FetchError(f"{url}: package's manifest.sig is unparseable: {exc}") from exc
 
-    data = lgx_path.read_bytes()
-    sha256 = hashlib.sha256(data).hexdigest()
-    size = len(data)
+    sha256, size = file_sha256_and_size(lgx_path)
 
     name = manifest.get("name", "")
     version = manifest.get("version", "")
@@ -627,11 +714,17 @@ def resolve_lgx(
             f"`--with-local {url} <path>` on the command line)"
         )
 
-    # Disambiguate filenames so two URLs ending in the same basename
-    # don't collide in workdir. The lgx file itself is opaque; the name
-    # we pick is just a working handle.
-    lgx_path = workdir / f"pkg-{len(list(workdir.iterdir())):04d}.lgx"
-    last_modified = download(url, lgx_path)
+    # Disambiguate filenames with mkstemp so concurrent downloads never
+    # collide in workdir, while keeping the package stem readable in logs.
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", url.rsplit("/", 1)[-1].removesuffix(".lgx"))[:80]
+    fd, tmp_name = tempfile.mkstemp(dir=workdir, prefix=f"{stem}-", suffix=".lgx")
+    os.close(fd)
+    lgx_path = pathlib.Path(tmp_name)
+    try:
+        last_modified = download(url, lgx_path)
+    except BaseException:
+        lgx_path.unlink(missing_ok=True)
+        raise
     return lgx_path, iso_from_http_date(last_modified)
 
 
@@ -648,9 +741,17 @@ def fetch_entry(
     `resolve_lgx`; this wrapper exists so the build/add/validate loops
     can keep their per-URL shape and the downstream
     `version_entry_from_lgx` stays one code path regardless of where
-    the bytes came from."""
+    the bytes came from.
+
+    Downloaded temporary `.lgx` files are unlinked immediately after
+    processing so peak disk usage stays bounded to active workers rather
+    than the entire catalog."""
     lgx_path, released_at = resolve_lgx(url, local_path, fetch_mode, workdir)
-    return version_entry_from_lgx(url, lgx_path, released_at, icons_dir, icons_rel)
+    try:
+        return version_entry_from_lgx(url, lgx_path, released_at, icons_dir, icons_rel)
+    finally:
+        if lgx_path.parent == workdir:
+            lgx_path.unlink(missing_ok=True)
 
 
 # ── index mutation helpers ───────────────────────────────────────────────
@@ -788,13 +889,129 @@ def resolve_icons_dir(args: argparse.Namespace) -> pathlib.Path | None:
     return base / sub if sub else base
 
 
+class ReuseCache:
+    """Version entries of a previously built index, keyed by (url, sha256).
+
+    An entry is reused only when the current input line carries the same
+    url and `sha256:` digest, i.e. the exact bytes it was built from.
+    INDEX itself is trusted: a reused entry's manifest and signature are
+    copied from it, not re-derived from the package."""
+
+    def __init__(self, source: str, workdir: pathlib.Path) -> None:
+        self.source = source
+        self.entries: dict[tuple[str, str], dict] = {}
+        self.has_icons = False
+        try:
+            if source.startswith("https://"):
+                local = workdir / "reuse-index.json"
+                download(source, local)
+            else:
+                local = pathlib.Path(source)
+            doc = json.loads(local.read_text(encoding="utf-8"))
+        except (FetchError, OSError, ValueError) as exc:
+            warn(f"--reuse {source}: {exc}; rebuilding every package")
+            return
+        if not isinstance(doc, dict) or doc.get("schemaVersion") != SCHEMA_VERSION:
+            got = doc.get("schemaVersion") if isinstance(doc, dict) else None
+            warn(f"--reuse {source}: schemaVersion {got!r} != {SCHEMA_VERSION}; "
+                 f"rebuilding every package")
+            return
+        packages = doc.get("packages")
+        for pkg in packages if isinstance(packages, list) else []:
+            if not isinstance(pkg, dict) or not isinstance(pkg.get("versions"), list):
+                continue
+            for v in pkg["versions"]:
+                if self._usable(pkg.get("name"), v):
+                    self.entries[(v["url"], v["sha256"])] = v
+        # Built without --no-icons, so a missing `icon` may mean a non-PNG one.
+        self.has_icons = any("icon" in v for v in self.entries.values())
+
+    @staticmethod
+    def _usable(pkg_name: object, v: object) -> bool:
+        if not isinstance(v, dict):
+            return False
+        manifest = v.get("manifest")
+        return (isinstance(v.get("url"), str) and is_sha256_hex(v.get("sha256"))
+                and isinstance(v.get("rootHash"), str) and v["rootHash"] != ""
+                and isinstance(manifest, dict)
+                and manifest.get("name") == pkg_name and isinstance(pkg_name, str)
+                and isinstance(manifest.get("version"), str) and manifest["version"] != "")
+
+    def _icon_bytes(self, rel: str, workdir: pathlib.Path) -> bytes:
+        if self.source.startswith("https://"):
+            fd, name = tempfile.mkstemp(dir=workdir, suffix=".png")
+            os.close(fd)
+            tmp = pathlib.Path(name)
+            try:
+                download(urllib.parse.urljoin(self.source, rel), tmp)
+                return tmp.read_bytes()
+            finally:
+                tmp.unlink(missing_ok=True)
+        return (pathlib.Path(self.source).parent / rel).read_bytes()
+
+    @staticmethod
+    def _safe_rel(rel: object) -> bool:
+        if not isinstance(rel, str) or not rel or "\\" in rel or ":" in rel:
+            return False
+        parts = rel.split("/")
+        return parts[0] != "" and ".." not in parts
+
+    def lookup(
+        self,
+        url: str,
+        digest: str | None,
+        workdir: pathlib.Path,
+        icons_dir: pathlib.Path | None,
+        icons_rel: str,
+    ) -> tuple[str, dict] | None:
+        """Return (name, entry) for a cache hit, or None to build it."""
+        if digest is None:
+            return None
+        cached = self.entries.get((url, digest))
+        if cached is None:
+            return None
+        entry = json.loads(json.dumps(cached))
+        manifest = entry["manifest"]
+        icon = entry.get("icon")
+        manifest_icon = manifest.get("icon")
+
+        if icons_dir is None:
+            entry.pop("icon", None)
+        elif icon is None and manifest_icon:
+            # A full build publishes no icon only for a non-PNG one.
+            if not self.has_icons or str(manifest_icon).lower().endswith(".png"):
+                return None
+        elif icon is not None:
+            if not isinstance(icon, dict) or not self._safe_rel(icon.get("path")) \
+                    or not is_sha256_hex(icon.get("sha256")):
+                return None
+            dest = icons_dir / f"{icon['sha256']}.png"
+            try:
+                data = dest.read_bytes() if dest.exists() else \
+                    self._icon_bytes(icon["path"], workdir)
+            except (FetchError, OSError) as exc:
+                info(f"cache miss for {url}: icon unavailable ({exc})")
+                return None
+            if hashlib.sha256(data).hexdigest() != icon["sha256"]:
+                info(f"cache miss for {url}: icon sha256 mismatch")
+                return None
+            entry["icon"] = publish_icon(data, icons_dir, icons_rel)
+        info(f"reusing {url}")
+        return manifest["name"], entry
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     require_lgx()
     require_lgx_semver()
     urls_file = pathlib.Path(args.urls_file)
     if not urls_file.exists():
         die(f"urls file not found: {urls_file}")
-    pairs = merge_cli_pairs(read_url_pairs(urls_file), args.with_local)
+    if args.reuse and args.reuse.startswith("http://"):
+        die("--reuse: plain http:// is not accepted; use https:// or a local path")
+    if args.reuse and args.reuse.startswith("https://") and args.fetch == "none":
+        die("--reuse with a URL needs network access, which --fetch none forbids")
+    digests: dict[str, str] = {}
+    pairs = merge_cli_pairs(read_url_pairs(urls_file, digests), args.with_local)
     if not pairs:
         die(f"{urls_file}: no URLs found (blank lines and `#` comments are ignored)")
 
@@ -808,18 +1025,42 @@ def cmd_build(args: argparse.Namespace) -> int:
     icons_dir = resolve_icons_dir(args)
     with tempfile.TemporaryDirectory(prefix="logos-index-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
-        for url, local_path, urls in pairs:
+        cache = ReuseCache(args.reuse, workdir) \
+            if args.reuse and args.fetch != "all" else None
+
+        def fetch(pair: tuple[str, str | None, list[str]]) -> tuple[str, dict, bool]:
+            url, local_path, _ = pair
+            if cache is not None and local_path is None:
+                hit = cache.lookup(url, digests.get(url), workdir,
+                                   icons_dir, args.icons_dir)
+                if hit is not None:
+                    return (*hit, True)
+            name, entry = fetch_entry(url, local_path, args.fetch, workdir,
+                                      icons_dir, args.icons_dir)
+            expected = digests.get(url)
+            if expected is not None and entry["sha256"] != expected:
+                raise FetchError(f"{url}: sha256 {entry['sha256']} does not match "
+                                 f"the declared sha256:{expected}")
+            return name, entry, False
+
+        reused = 0
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            results = pool.map(fetch, pairs)
             try:
-                name, entry = fetch_entry(url, local_path, args.fetch, workdir,
-                                          icons_dir, args.icons_dir)
-            except FetchError as exc:
-                # Single-package failure aborts the build (locked
-                # policy: a bad input is not silently dropped).
-                die(str(exc))
+                for (_, _, urls), (name, entry, hit) in zip(pairs, results):
+                    reused += hit
+                    entry["urls"] = urls
+                    merge_version(index, name, entry)
+            except BaseException as exc:
+                pool.shutdown(wait=True, cancel_futures=True)
+                if isinstance(exc, FetchError):
+                    # Single-package failure aborts the build (locked
+                    # policy: a bad input is not silently dropped).
+                    die(str(exc))
+                raise
 
-            entry["urls"] = urls
-
-            merge_version(index, name, entry)
+        if cache is not None:
+            info(f"reused {reused} of {len(pairs)} package(s) from {args.reuse}")
 
     sort_versions(index)
     out = pathlib.Path(args.output)
@@ -1423,6 +1664,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 # ── argparse wiring ──────────────────────────────────────────────────────
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="index.py",
@@ -1455,7 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb = sub.add_parser("build", help="full rebuild from a URL-list file")
     pb.add_argument("urls_file",
                     help="text file with one entry per line: "
-                         "`[logos:<network>:<cid> ...] <url> [<local-path>]` "
+                         "`[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]` "
                          "(whitespace-separated). "
                          "Blank lines + `#` comments ignored.")
     pb.add_argument("--icons-dir", default="icons",
@@ -1470,6 +1718,17 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--name", default=None,
                     help="repositoryName for the header (default: read from "
                          "./logos-repo.json, fallback to 'unknown')")
+    pb.add_argument("-j", "--jobs", type=_positive_int,
+                    default=DEFAULT_BUILD_JOBS,
+                    help="packages to download and verify concurrently; "
+                         "output is identical for any value "
+                         f"[default: {DEFAULT_BUILD_JOBS}]")
+    pb.add_argument("--reuse", default=None, metavar="INDEX",
+                    help="previous index.json (path or https URL), trusted: "
+                         "reuse the entry and icon of every line whose "
+                         "`sha256:` digest and url match one of its versions, "
+                         "instead of downloading and verifying that package "
+                         "again. Ignored with --fetch all")
     _add_pair_flags(pb)
     pb.set_defaults(func=cmd_build)
 
@@ -1487,7 +1746,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "--from-file or --with-local)")
     pa.add_argument("--from-file", default=None,
                     help="read additional URLs from this file (lines are "
-                         "`[logos:<network>:<cid> ...] <url> [<local-path>]`)")
+                         "`[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`)")
     _add_pair_flags(pa)
     pa.set_defaults(func=cmd_add)
 
