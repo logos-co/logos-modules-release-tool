@@ -15,7 +15,7 @@
 #
 # Usage:
 #   ./index.py build    <urls-file>         [-o index.json] [--name NAME]
-#                                           [-j JOBS] [--reuse INDEX]
+#                                           [-j JOBS] [--reuse INDEX] [--allow-empty]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
 #   ./index.py add      <index.json> [<url>...] [--from-file FILE]
 #                                           [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -1012,8 +1012,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         die("--reuse with a URL needs network access, which --fetch none forbids")
     digests: dict[str, str] = {}
     pairs = merge_cli_pairs(read_url_pairs(urls_file, digests), args.with_local)
-    if not pairs:
-        die(f"{urls_file}: no URLs found (blank lines and `#` comments are ignored)")
+    if not pairs and not args.allow_empty:
+        die(f"{urls_file}: no URLs found (blank lines and `#` comments are ignored; "
+            "pass --allow-empty for a catalog with nothing published yet)")
 
     index: dict = {
         "schemaVersion": SCHEMA_VERSION,
@@ -1729,6 +1730,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "`sha256:` digest and url match one of its versions, "
                          "instead of downloading and verifying that package "
                          "again. Ignored with --fetch all")
+    pb.add_argument("--allow-empty", action="store_true",
+                    help="write an index with no packages when the URL list "
+                         "is empty, for a catalog with nothing published yet "
+                         "(default: an empty list is an error)")
     _add_pair_flags(pb)
     pb.set_defaults(func=cmd_build)
 

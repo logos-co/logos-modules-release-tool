@@ -12,7 +12,9 @@ pass, which would defeat the point.
     nix build github:logos-co/logos-package#lgx   # then put ./result/bin on PATH
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -599,6 +601,40 @@ class TestCmdBuild(unittest.TestCase):
                  mock.patch.object(index, "fetch_entry", side_effect=fake_fetch):
                 with self.assertRaises(SystemExit):
                     index.main(["build", str(urls_file), "-o", str(out_index), "--name", "test"])
+
+    def test_allow_empty_writes_a_catalog_with_no_packages(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            urls_file = tmp / "urls.txt"
+            urls_file.write_text("# nothing published yet\n")
+            out_index = tmp / "index.json"
+            with mock.patch.object(index, "require_lgx"), \
+                 mock.patch.object(index, "require_lgx_semver"):
+                rc = index.main([
+                    "build", str(urls_file), "-o", str(out_index),
+                    "--name", "demo", "--allow-empty",
+                ])
+            self.assertEqual(rc, 0)
+            written = json.loads(out_index.read_text())
+            self.assertEqual(written["packages"], [])
+            self.assertEqual(written["repositoryName"], "demo")
+            self.assertEqual(written["schemaVersion"], index.SCHEMA_VERSION)
+
+    def test_empty_url_list_is_rejected_without_allow_empty(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            urls_file = tmp / "urls.txt"
+            urls_file.write_text("# nothing published yet\n")
+            out_index = tmp / "index.json"
+            stderr = io.StringIO()
+            with mock.patch.object(index, "require_lgx"), \
+                 mock.patch.object(index, "require_lgx_semver"), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit):
+                index.main(["build", str(urls_file), "-o", str(out_index), "--name", "demo"])
+            self.assertIn("no URLs found", stderr.getvalue())
+            self.assertIn("--allow-empty", stderr.getvalue())
+            self.assertFalse(out_index.exists())
 
 
 # ─── logos-repo.json and the includes document ───────────────────────────────
