@@ -389,11 +389,40 @@ class TestBuildOptimizations(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
         self.assertEqual(size, len(payload))
 
-    def test_emit_icon_sidecar_prefers_single_variant_extract(self):
+    def test_emit_icon_sidecar_prefers_assets_only_extract(self):
         calls: list[tuple[str, ...]] = []
 
         def fake_lgx_run(*args: str) -> bytes:
             calls.append(args)
+            out_dir = pathlib.Path(args[args.index("-o") + 1])
+            icon_path = out_dir / "assets" / "icon.png"
+            icon_path.parent.mkdir(parents=True, exist_ok=True)
+            icon_path.write_bytes(PNG)
+            return b""
+
+        manifest = {
+            "icon": "assets/icon.png",
+            "main": {"linux-amd64": "a.so", "darwin-arm64": "a.dylib"},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            lgx_path = tmp / "demo.lgx"
+            lgx_path.write_bytes(b"fake")
+            icons_dir = tmp / "icons"
+            with mock.patch.object(index, "lgx_run", side_effect=fake_lgx_run):
+                icon = index.emit_icon_sidecar(lgx_path, manifest, icons_dir, "icons")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--assets-only", calls[0])
+        self.assertNotIn("-v", calls[0])
+        self.assertEqual(icon, {"path": f"icons/{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)})
+
+    def test_emit_icon_sidecar_falls_back_to_single_variant_when_assets_only_unsupported(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_lgx_run(*args: str) -> bytes:
+            calls.append(args)
+            if "--assets-only" in args:
+                raise RuntimeError("unknown option --assets-only")
             out_dir = pathlib.Path(args[args.index("-o") + 1])
             variant = args[args.index("-v") + 1]
             icon_path = out_dir / variant / "assets" / "icon.png"
@@ -403,6 +432,35 @@ class TestBuildOptimizations(unittest.TestCase):
 
         manifest = {
             "icon": "assets/icon.png",
+            "main": {"linux-amd64": "a.so", "darwin-arm64": "a.dylib"},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            lgx_path = tmp / "demo.lgx"
+            lgx_path.write_bytes(b"fake")
+            icons_dir = tmp / "icons"
+            with mock.patch.object(index, "lgx_run", side_effect=fake_lgx_run):
+                icon = index.emit_icon_sidecar(lgx_path, manifest, icons_dir, "icons")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--assets-only", calls[0])
+        self.assertIn("-v", calls[1])
+        self.assertEqual(calls[1][calls[1].index("-v") + 1], "darwin-arm64")
+        self.assertEqual(icon, {"path": f"icons/{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)})
+
+    def test_emit_icon_sidecar_uses_single_variant_for_legacy_icon(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_lgx_run(*args: str) -> bytes:
+            calls.append(args)
+            out_dir = pathlib.Path(args[args.index("-o") + 1])
+            variant = args[args.index("-v") + 1]
+            icon_path = out_dir / variant / "icon.png"
+            icon_path.parent.mkdir(parents=True, exist_ok=True)
+            icon_path.write_bytes(PNG)
+            return b""
+
+        manifest = {
+            "icon": "icon.png",
             "main": {"linux-amd64": "a.so", "darwin-arm64": "a.dylib"},
         }
         with tempfile.TemporaryDirectory() as tmpdir:

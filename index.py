@@ -462,12 +462,14 @@ def emit_icon_sidecar(
     if not icon_rel or icons_dir is None:
         return None
 
-    # Prefer extracting a single variant (`-v`) when `manifest.main` names
-    # one: `lgx extract -v` emits root-level `assets/` alongside the variant
-    # too, so we avoid unpacking all 4+ platform binaries just to read a
-    # 12 KB PNG. Fall back to full `lgx extract` if single-variant extraction
-    # fails or does not contain the icon (e.g. a legacy package whose icon
-    # only lives in a differently-named variant).
+    # Extraction order (fastest to broadest):
+    #   1. `lgx extract --assets-only` when `icon_rel` is under `assets/`
+    #      (0.4.0+ packages): extracts only root `assets/` into `<out>/assets/`
+    #      without unpacking any platform binaries.
+    #   2. `lgx extract -v <variant>` when `manifest.main` names a variant
+    #      (legacy pre-0.4.0 icons inside a variant, or older `lgx` binaries
+    #      without `--assets-only`): avoids unpacking all 4+ platform binaries.
+    #   3. Full `lgx extract` fallback if neither of the above found the icon.
     preferred_variant: str | None = None
     main_map = manifest.get("main")
     if isinstance(main_map, dict):
@@ -478,7 +480,16 @@ def emit_icon_sidecar(
     with tempfile.TemporaryDirectory(prefix="logos-icon-") as td:
         out = pathlib.Path(td)
         found: list[pathlib.Path] = []
-        if preferred_variant is not None:
+        if icon_rel.startswith("assets/"):
+            try:
+                lgx_run("extract", str(lgx_path), "--assets-only", "-o", str(out))
+                candidate = out / icon_rel
+                if candidate.is_file() and candidate.resolve().is_relative_to(out.resolve()):
+                    found = [candidate]
+            except RuntimeError:
+                found = []
+
+        if not found and preferred_variant is not None:
             try:
                 lgx_run("extract", str(lgx_path), "-v", preferred_variant, "-o", str(out))
                 found = sorted(out.glob(f"*/{icon_rel}"))
