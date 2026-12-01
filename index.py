@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -470,9 +471,14 @@ def emit_icon_sidecar(
     # Content-addressed: identical bytes are already published.
     if not dest.exists():
         fd, tmp = tempfile.mkstemp(dir=icons_dir, suffix=".png.tmp")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dest)
+        except BaseException:
+            pathlib.Path(tmp).unlink(missing_ok=True)
+            raise
         info(f"published icon {dest.name} ({len(data)} bytes)")
 
     # Relative to the index, so re-mirroring a catalog is a base-URL swap.
@@ -636,10 +642,15 @@ def resolve_lgx(
     # Disambiguate filenames so two URLs ending in the same basename
     # don't collide in workdir. The lgx file itself is opaque; the name
     # we pick is just a working handle.
-    fd, name = tempfile.mkstemp(dir=workdir, prefix="pkg-", suffix=".lgx")
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", url.rsplit("/", 1)[-1].removesuffix(".lgx"))[:80]
+    fd, name = tempfile.mkstemp(dir=workdir, prefix=f"{stem}-", suffix=".lgx")
     os.close(fd)
     lgx_path = pathlib.Path(name)
-    last_modified = download(url, lgx_path)
+    try:
+        last_modified = download(url, lgx_path)
+    except BaseException:
+        lgx_path.unlink(missing_ok=True)
+        raise
     return lgx_path, iso_from_http_date(last_modified)
 
 
@@ -832,11 +843,13 @@ def cmd_build(args: argparse.Namespace) -> int:
                 for (_, _, urls), (name, entry) in zip(pairs, results):
                     entry["urls"] = urls
                     merge_version(index, name, entry)
-            except FetchError as exc:
-                # Single-package failure aborts the build (locked
-                # policy: a bad input is not silently dropped).
+            except BaseException as exc:
                 pool.shutdown(wait=True, cancel_futures=True)
-                die(str(exc))
+                if isinstance(exc, FetchError):
+                    # Single-package failure aborts the build (locked
+                    # policy: a bad input is not silently dropped).
+                    die(str(exc))
+                raise
 
     sort_versions(index)
     out = pathlib.Path(args.output)
