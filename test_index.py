@@ -12,11 +12,16 @@ pass, which would defeat the point.
     nix build github:logos-co/logos-package#lgx   # then put ./result/bin on PATH
 """
 
+import hashlib
+import json
+import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import index
 
@@ -243,9 +248,299 @@ class TestReadUrlPairs(unittest.TestCase):
         with self.assertRaises(SystemExit):
             read_line(f"logos:logos.test: {LGX_URL}")
 
+    def test_a_leading_digest_is_recorded_and_not_a_source(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = pathlib.Path(tmpdir) / "urls.txt"
+            path.write_text(f"sha256:{'AB' * 32} {CID_URL} {LGX_URL}\n")
+            digests: dict = {}
+            pairs = index.read_url_pairs(path, digests)
+        self.assertEqual(pairs, [(LGX_URL, None, [CID_URL, LGX_URL])])
+        self.assertEqual(digests, {LGX_URL: "ab" * 32})
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_a_digest_is_ignored_without_a_digests_map(self):
+        self.assertEqual(read_line(f"sha256:{'0' * 64} {LGX_URL}"),
+                         [(LGX_URL, None, [LGX_URL])])
+
+    def test_a_malformed_digest_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            read_line(f"sha256:abc {LGX_URL}")
+
+    def test_a_digest_may_follow_the_cids(self):
+        self.assertEqual(read_line(f"{CID_URL} sha256:{'0' * 64} {LGX_URL}"),
+                         [(LGX_URL, None, [CID_URL, LGX_URL])])
+
+    def test_two_digests_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            read_line(f"sha256:{'0' * 64} sha256:{'1' * 64} {LGX_URL}")
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"icon"
+PNG_SHA = hashlib.sha256(PNG).hexdigest()
+LGX_SHA = "1" * 64
+
+
+def cached_entry(icon: bool = True, manifest_icon: str | None = "icon.png") -> dict:
+    manifest = {"name": "demo_module", "version": "1.0.0"}
+    if manifest_icon:
+        manifest["icon"] = manifest_icon
+    entry = {"releasedAt": "2026-01-01T00:00:00Z", "url": LGX_URL,
+             "sha256": LGX_SHA, "rootHash": "r", "manifest": manifest}
+    if icon:
+        entry["icon"] = {"path": f"{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)}
+    return entry
+
+
+class TestReuseCache(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self._tmp.name)
+        (self.dir / "prev").mkdir()
+        (self.dir / "prev" / f"{PNG_SHA}.png").write_bytes(PNG)
+        self.out = self.dir / "out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def cache(self, *entries: dict, schema: int = index.SCHEMA_VERSION):
+        return self.cache_doc({"schemaVersion": schema, "packages": [
+            {"name": "demo_module", "versions": list(entries)}]})
+
+    def cache_doc(self, doc: object):
+        prev = self.dir / "prev" / "index.json"
+        prev.write_text(json.dumps(doc))
+        return index.ReuseCache(str(prev), self.dir)
+
+    def lookup(self, cache, digest: str | None = LGX_SHA, icons: bool = True):
+        return cache.lookup(LGX_URL, digest, self.dir,
+                            self.out if icons else None, "")
+
+    def test_matching_url_and_digest_reuses_the_entry_and_its_icon(self):
+        name, entry = self.lookup(self.cache(cached_entry()))
+        self.assertEqual(name, "demo_module")
+        self.assertEqual(entry["icon"]["sha256"], PNG_SHA)
+        dest = self.out / f"{PNG_SHA}.png"
+        self.assertEqual(dest.read_bytes(), PNG)
+        self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o644)
+
+    def test_a_different_or_missing_digest_is_a_miss(self):
+        cache = self.cache(cached_entry())
+        self.assertIsNone(self.lookup(cache, digest="2" * 64))
+        self.assertIsNone(self.lookup(cache, digest=None))
+
+    def test_another_schema_version_disables_reuse(self):
+        cache = self.cache(cached_entry(), schema=index.SCHEMA_VERSION + 1)
+        self.assertIsNone(self.lookup(cache))
+
+    def test_an_icon_that_does_not_match_its_sha256_is_a_miss(self):
+        (self.dir / "prev" / f"{PNG_SHA}.png").write_bytes(b"tampered")
+        self.assertIsNone(self.lookup(self.cache(cached_entry())))
+
+    def test_no_icons_drops_the_icon(self):
+        _, entry = self.lookup(self.cache(cached_entry()), icons=False)
+        self.assertNotIn("icon", entry)
+
+    def test_a_non_png_icon_is_reused_without_a_sidecar(self):
+        other = dict(cached_entry(), url="https://example.com/other.lgx")
+        cache = self.cache(cached_entry(icon=False, manifest_icon="icon.svg"), other)
+        _, entry = self.lookup(cache)
+        self.assertNotIn("icon", entry)
+
+    def test_an_index_built_without_icons_is_a_miss_for_a_package_with_one(self):
+        self.assertIsNone(self.lookup(self.cache(cached_entry(icon=False))))
+
+    def test_a_missing_png_icon_is_a_miss_even_when_others_have_icons(self):
+        other = dict(cached_entry(), url="https://example.com/other.lgx")
+        self.assertIsNone(self.lookup(self.cache(cached_entry(icon=False), other)))
+
+    def test_malformed_indexes_disable_reuse_without_crashing(self):
+        for doc in ([], {"schemaVersion": index.SCHEMA_VERSION, "packages": None},
+                    {"schemaVersion": index.SCHEMA_VERSION, "packages": [None, {"versions": 3}]}):
+            self.assertIsNone(self.lookup(self.cache_doc(doc)))
+
+    def test_an_entry_without_root_hash_or_version_is_not_reused(self):
+        no_root = cached_entry()
+        del no_root["rootHash"]
+        no_version = cached_entry()
+        del no_version["manifest"]["version"]
+        self.assertIsNone(self.lookup(self.cache(no_root)))
+        self.assertIsNone(self.lookup(self.cache(no_version)))
+
+    def test_an_entry_filed_under_another_package_is_not_reused(self):
+        entry = cached_entry()
+        entry["manifest"]["name"] = "other_module"
+        self.assertIsNone(self.lookup(self.cache(entry)))
+
+    def test_an_icon_path_outside_the_index_is_a_miss(self):
+        for path in ("../x.png", "/etc/x.png", "https://evil.example/x.png"):
+            entry = cached_entry()
+            entry["icon"]["path"] = path
+            self.assertIsNone(self.lookup(self.cache(entry)))
+
+
+class TestBuildOptimizations(unittest.TestCase):
+
+    def test_file_sha256_and_size_streams_multi_chunk_files(self):
+        payload = b"logos-chunk-" * 150_000  # ~1.8 MB (> 1 MiB chunk)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = pathlib.Path(tmpdir) / "pkg.lgx"
+            p.write_bytes(payload)
+            digest, size = index.file_sha256_and_size(p)
+        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(size, len(payload))
+
+    def test_emit_icon_sidecar_prefers_single_variant_extract(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_lgx_run(*args: str) -> bytes:
+            calls.append(args)
+            out_dir = pathlib.Path(args[args.index("-o") + 1])
+            variant = args[args.index("-v") + 1]
+            icon_path = out_dir / variant / "assets" / "icon.png"
+            icon_path.parent.mkdir(parents=True, exist_ok=True)
+            icon_path.write_bytes(PNG)
+            return b""
+
+        manifest = {
+            "icon": "assets/icon.png",
+            "main": {"linux-amd64": "a.so", "darwin-arm64": "a.dylib"},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            lgx_path = tmp / "demo.lgx"
+            lgx_path.write_bytes(b"fake")
+            icons_dir = tmp / "icons"
+            with mock.patch.object(index, "lgx_run", side_effect=fake_lgx_run):
+                icon = index.emit_icon_sidecar(lgx_path, manifest, icons_dir, "icons")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-v", calls[0])
+        self.assertEqual(calls[0][calls[0].index("-v") + 1], "darwin-arm64")
+        self.assertEqual(icon, {"path": f"icons/{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)})
+
+    def test_emit_icon_sidecar_falls_back_to_full_extract(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_lgx_run(*args: str) -> bytes:
+            calls.append(args)
+            if "-v" in args:
+                raise RuntimeError("variant not found")
+            out_dir = pathlib.Path(args[args.index("-o") + 1])
+            icon_path = out_dir / "qml" / "icon.png"
+            icon_path.parent.mkdir(parents=True, exist_ok=True)
+            icon_path.write_bytes(PNG)
+            return b""
+
+        manifest = {"icon": "icon.png", "main": {"linux-amd64": "a.so"}}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            lgx_path = tmp / "demo.lgx"
+            lgx_path.write_bytes(b"fake")
+            icons_dir = tmp / "icons"
+            with mock.patch.object(index, "lgx_run", side_effect=fake_lgx_run):
+                icon = index.emit_icon_sidecar(lgx_path, manifest, icons_dir, "")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("-v", calls[0])
+        self.assertNotIn("-v", calls[1])
+        self.assertEqual(icon, {"path": f"{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)})
+
+
+class TestCmdBuild(unittest.TestCase):
+
+    def test_parallel_reuse_preserves_order_and_updates_urls(self):
+        url_a = "https://example.com/a-1.0.0.lgx"
+        url_b = "https://example.com/b-1.0.0.lgx"
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            prev_dir = tmp / "prev"
+            prev_dir.mkdir()
+            (prev_dir / f"{PNG_SHA}.png").write_bytes(PNG)
+            prev_index = prev_dir / "index.json"
+            prev_index.write_text(json.dumps({
+                "schemaVersion": index.SCHEMA_VERSION,
+                "repositoryName": "test",
+                "generatedAt": "2026-01-01T00:00:00Z",
+                "packages": [{
+                    "name": "mod_a",
+                    "versions": [{
+                        "releasedAt": "2026-01-01T00:00:00Z",
+                        "publisherRef": "mod_a-v1.0.0",
+                        "url": url_a,
+                        "urls": [url_a],
+                        "size": 10,
+                        "sha256": sha_a,
+                        "rootHash": "ra",
+                        "manifest": {"name": "mod_a", "version": "1.0.0", "icon": "icon.png"},
+                        "icon": {"path": f"{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)},
+                    }],
+                }],
+            }))
+
+            urls_file = tmp / "urls.txt"
+            urls_file.write_text(
+                f"sha256:{sha_a} {CID_URL} {url_a}\n"
+                f"sha256:{sha_b} {url_b}\n"
+            )
+            out_index = tmp / "out" / "index.json"
+
+            fetched: list[str] = []
+
+            def fake_fetch(url, local_path, fetch_mode, workdir, icons_dir, icons_rel):
+                fetched.append(url)
+                return "mod_b", {
+                    "releasedAt": "2026-01-02T00:00:00Z",
+                    "publisherRef": "mod_b-v1.0.0",
+                    "url": url,
+                    "size": 20,
+                    "sha256": sha_b,
+                    "rootHash": "rb",
+                    "manifest": {"name": "mod_b", "version": "1.0.0"},
+                }
+
+            with mock.patch.object(index, "require_lgx"), \
+                 mock.patch.object(index, "require_lgx_semver"), \
+                 mock.patch.object(index, "fetch_entry", side_effect=fake_fetch):
+                rc = index.main([
+                    "build", str(urls_file),
+                    "-o", str(out_index),
+                    "--name", "test",
+                    "--icons-dir", "",
+                    "-j", "4",
+                    "--reuse", str(prev_index),
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(fetched, [url_b])  # url_a was reused
+            built = json.loads(out_index.read_text())
+            self.assertEqual([p["name"] for p in built["packages"]], ["mod_a", "mod_b"])
+            self.assertEqual(built["packages"][0]["versions"][0]["urls"], [CID_URL, url_a])
+            self.assertTrue((tmp / "out" / f"{PNG_SHA}.png").exists())
+
+    def test_declared_sha256_mismatch_aborts_build(self):
+        url_b = "https://example.com/b-1.0.0.lgx"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            urls_file = tmp / "urls.txt"
+            urls_file.write_text(f"sha256:{'b' * 64} {url_b}\n")
+            out_index = tmp / "index.json"
+
+            def fake_fetch(url, local_path, fetch_mode, workdir, icons_dir, icons_rel):
+                return "mod_b", {
+                    "releasedAt": "2026-01-02T00:00:00Z",
+                    "publisherRef": "mod_b-v1.0.0",
+                    "url": url,
+                    "size": 20,
+                    "sha256": "c" * 64,
+                    "rootHash": "rb",
+                    "manifest": {"name": "mod_b", "version": "1.0.0"},
+                }
+
+            with mock.patch.object(index, "require_lgx"), \
+                 mock.patch.object(index, "require_lgx_semver"), \
+                 mock.patch.object(index, "fetch_entry", side_effect=fake_fetch):
+                with self.assertRaises(SystemExit):
+                    index.main(["build", str(urls_file), "-o", str(out_index), "--name", "test"])
 
 
 # ─── logos-repo.json and the includes document ───────────────────────────────
@@ -427,3 +722,7 @@ class ValidateIncludesRanges(unittest.TestCase):
             self.assertEqual(index.validate_includes_doc(doc), [])
         finally:
             index._lgx_has_semver = real
+
+
+if __name__ == "__main__":
+    unittest.main()
