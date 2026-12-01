@@ -74,6 +74,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -258,15 +259,23 @@ def resolve_repo_name(cli_name: str | None) -> str:
 
 # ── URL list parsing ─────────────────────────────────────────────────────
 
-def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]]:
-    """One entry per line: `[logos:<network>:<cid> ...] <url> [<local-path>]`.
+def read_url_pairs(
+    path: pathlib.Path,
+    digests: dict[str, str] | None = None,
+) -> list[tuple[str, str | None, list[str]]]:
+    """One entry per line:
+    `[sha256:<hex>] [logos:<network>:<cid> ...] <url> [<local-path>]`.
     Blank lines and `#` comments are ignored; an inline ` #...` trailing
     comment is stripped too — common shell-style file convention.
 
     Returns a list of (url, local_path, urls) tuples in file order, with
     `urls` holding the `logos:` sources (if any) then `url`, and
     `local_path = None` for URL-only lines. Backwards-compatible with
-    the historical `<url> [<local-path>]` files."""
+    the historical `<url> [<local-path>]` files.
+
+    The optional `sha256:` token is the expected digest of the file at
+    `url`. When `digests` is given it is filled with url -> hex for the
+    lines that carry one; otherwise the token is accepted and ignored."""
     pairs: list[tuple[str, str | None, list[str]]] = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         # Strip an inline comment if present, but only when preceded by
@@ -279,6 +288,16 @@ def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+
+        digest = None
+        if line.startswith("sha256:"):
+            toks = line.split(None, 1)
+            digest = toks[0][len("sha256:"):].lower()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                die(f"{path}: {toks[0]} is not sha256:<64 hex digits>")
+            if len(toks) < 2:
+                die(f"{path}: no downloadable URL after {toks[0]}")
+            line = toks[1]
 
         storage_urls = []
         while line.startswith("logos:"):
@@ -300,6 +319,8 @@ def read_url_pairs(path: pathlib.Path) -> list[tuple[str, str | None, list[str]]
         local_path = toks[1].strip() if len(toks) > 1 else None
         urls = storage_urls + [url]
         pairs.append((url, local_path, urls))
+        if digest is not None and digests is not None:
+            digests[url] = digest
     return pairs
 
 
@@ -465,10 +486,15 @@ def emit_icon_sidecar(
              "(clients will show a monogram)" % (lgx_path.name, icon_rel))
         return None
 
+    return publish_icon(data, icons_dir, icons_rel)
+
+
+def publish_icon(data: bytes, icons_dir: pathlib.Path, icons_rel: str) -> dict:
+    """Write icon bytes to `icons_dir/<sha256>.png` and return the entry's
+    `icon` object. Content-addressed: identical bytes are already published."""
     digest = hashlib.sha256(data).hexdigest()
     icons_dir.mkdir(parents=True, exist_ok=True)
     dest = icons_dir / f"{digest}.png"
-    # Content-addressed: identical bytes are already published.
     if not dest.exists():
         fd, tmp = tempfile.mkstemp(dir=icons_dir, suffix=".png.tmp")
         try:
@@ -811,13 +837,97 @@ def resolve_icons_dir(args: argparse.Namespace) -> pathlib.Path | None:
     return base / sub if sub else base
 
 
+class ReuseCache:
+    """Version entries of a previously built index, keyed by (url, sha256).
+
+    An entry is reused only when the current input line carries the same
+    url and `sha256:` digest, i.e. the exact bytes it was built from."""
+
+    def __init__(self, source: str, workdir: pathlib.Path) -> None:
+        self.source = source
+        self.entries: dict[tuple[str, str], dict] = {}
+        try:
+            if source.startswith(("https://", "http://")):
+                local = workdir / "reuse-index.json"
+                download(source, local)
+            else:
+                local = pathlib.Path(source)
+            doc = json.loads(local.read_text(encoding="utf-8"))
+        except (FetchError, OSError, ValueError) as exc:
+            warn(f"--reuse {source}: {exc}; rebuilding every package")
+            return
+        if doc.get("schemaVersion") != SCHEMA_VERSION:
+            warn(f"--reuse {source}: schemaVersion {doc.get('schemaVersion')!r} "
+                 f"!= {SCHEMA_VERSION}; rebuilding every package")
+            return
+        for pkg in doc.get("packages", []):
+            for v in pkg.get("versions", []):
+                if isinstance(v, dict) and v.get("url") and v.get("sha256"):
+                    self.entries[(v["url"], v["sha256"])] = v
+        # Built without --no-icons, so a missing `icon` means a non-PNG one.
+        self.has_icons = any("icon" in v for v in self.entries.values())
+
+    def _icon_bytes(self, rel: str, workdir: pathlib.Path) -> bytes:
+        if self.source.startswith(("https://", "http://")):
+            fd, name = tempfile.mkstemp(dir=workdir, suffix=".png")
+            os.close(fd)
+            tmp = pathlib.Path(name)
+            try:
+                download(urllib.parse.urljoin(self.source, rel), tmp)
+                return tmp.read_bytes()
+            finally:
+                tmp.unlink(missing_ok=True)
+        return (pathlib.Path(self.source).parent / rel).read_bytes()
+
+    def lookup(
+        self,
+        url: str,
+        digest: str | None,
+        workdir: pathlib.Path,
+        icons_dir: pathlib.Path | None,
+        icons_rel: str,
+    ) -> tuple[str, dict] | None:
+        """Return (name, entry) for a cache hit, or None to build it."""
+        if digest is None:
+            return None
+        cached = self.entries.get((url, digest))
+        if cached is None:
+            return None
+        entry = json.loads(json.dumps(cached))
+        manifest = entry.get("manifest") or {}
+        name = manifest.get("name")
+        if not name:
+            return None
+
+        icon = entry.get("icon")
+        if icons_dir is None:
+            entry.pop("icon", None)
+        elif manifest.get("icon") and (icon is not None or not self.has_icons):
+            if not isinstance(icon, dict) or not icon.get("path") or not icon.get("sha256"):
+                return None
+            dest = icons_dir / f"{icon['sha256']}.png"
+            try:
+                data = dest.read_bytes() if dest.exists() else \
+                    self._icon_bytes(icon["path"], workdir)
+            except (FetchError, OSError) as exc:
+                info(f"cache miss for {url}: icon unavailable ({exc})")
+                return None
+            if hashlib.sha256(data).hexdigest() != icon["sha256"]:
+                info(f"cache miss for {url}: icon sha256 mismatch")
+                return None
+            entry["icon"] = publish_icon(data, icons_dir, icons_rel)
+        info(f"reusing {url}")
+        return name, entry
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     require_lgx()
     require_lgx_semver()
     urls_file = pathlib.Path(args.urls_file)
     if not urls_file.exists():
         die(f"urls file not found: {urls_file}")
-    pairs = merge_cli_pairs(read_url_pairs(urls_file), args.with_local)
+    digests: dict[str, str] = {}
+    pairs = merge_cli_pairs(read_url_pairs(urls_file, digests), args.with_local)
     if not pairs:
         die(f"{urls_file}: no URLs found (blank lines and `#` comments are ignored)")
 
@@ -831,16 +941,25 @@ def cmd_build(args: argparse.Namespace) -> int:
     icons_dir = resolve_icons_dir(args)
     with tempfile.TemporaryDirectory(prefix="logos-index-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
+        cache = ReuseCache(args.reuse, workdir) if args.reuse else None
 
-        def fetch(pair: tuple[str, str | None, list[str]]) -> tuple[str, dict]:
+        def fetch(pair: tuple[str, str | None, list[str]]) -> tuple[str, dict, bool]:
             url, local_path, _ = pair
-            return fetch_entry(url, local_path, args.fetch, workdir,
-                               icons_dir, args.icons_dir)
+            if cache is not None and local_path is None:
+                hit = cache.lookup(url, digests.get(url), workdir,
+                                   icons_dir, args.icons_dir)
+                if hit is not None:
+                    return (*hit, True)
+            return (*fetch_entry(url, local_path, args.fetch, workdir,
+                                 icons_dir, args.icons_dir), False)
+
+        reused = 0
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             results = pool.map(fetch, pairs)
             try:
-                for (_, _, urls), (name, entry) in zip(pairs, results):
+                for (_, _, urls), (name, entry, hit) in zip(pairs, results):
+                    reused += hit
                     entry["urls"] = urls
                     merge_version(index, name, entry)
             except BaseException as exc:
@@ -850,6 +969,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                     # policy: a bad input is not silently dropped).
                     die(str(exc))
                 raise
+
+        if cache is not None:
+            info(f"reused {reused} of {len(pairs)} package(s) from {args.reuse}")
 
     sort_versions(index)
     out = pathlib.Path(args.output)
@@ -1512,6 +1634,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="packages to download and verify concurrently; "
                          "output is identical for any value "
                          f"[default: {DEFAULT_BUILD_JOBS}]")
+    pb.add_argument("--reuse", default=None, metavar="INDEX",
+                    help="previous index.json (path or URL): reuse the entry "
+                         "and icon of every line whose `sha256:` digest and "
+                         "url match one of its versions, instead of "
+                         "downloading and verifying that package again")
     _add_pair_flags(pb)
     pb.set_defaults(func=cmd_build)
 

@@ -40,7 +40,7 @@ reports them as unchecked rather than failing when it is not.
 ## Subcommands
 
 ```
-index.py build    <urls-file>         [-o index.json] [--name NAME] [-j JOBS]
+index.py build    <urls-file>         [-o index.json] [--name NAME] [-j JOBS] [--reuse INDEX]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
 index.py add      <index.json> [<url>...] [--from-file FILE]
                                       [--with-local URL PATH ...] [--fetch {missing,all,none}]
@@ -65,6 +65,12 @@ then to `"unknown"`.
 
 `-j/--jobs` sets how many packages are downloaded and verified concurrently
 (default 8). The output does not depend on it.
+
+`--reuse INDEX` takes a previously built `index.json` (path or URL). A line
+whose `sha256:` digest and URL match one of its versions reuses that entry
+and its icon instead of downloading and verifying the package again; every
+other line is built as usual. If `INDEX` cannot be read or has another
+`schemaVersion`, every package is rebuilt.
 
 ### `add` — merge new versions into an existing index
 
@@ -152,10 +158,14 @@ https://example.com/baz-v1.0.0.lgx	./dist/baz.lgx
 
 # … and either form can start with a Logos Storage CID, one per network.
 logos:logos.test:zDvZRwzm3g3mPcYu1NmDKV5jCccw4FZ83XKyu85AjSCg7gH7zQdL   https://example.com/qux-v1.0.0.lgx
+
+# … and with the file's expected sha256 before everything else.
+sha256:6e3a8f1dded4844dad89fa4a49495b55c199c8e6f2299abe19e214de8691f007   https://example.com/quux-v1.0.0.lgx
 ```
 
 The `logos:` sources and the URL all go into the entry's `urls`. The package
-is downloaded from the URL.
+is downloaded from the URL. The `sha256:` digest is only used by
+`build --reuse`.
 
 Inline trailing `# ...` comments are stripped too.
 

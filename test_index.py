@@ -12,6 +12,8 @@ pass, which would defeat the point.
     nix build github:logos-co/logos-package#lgx   # then put ./result/bin on PATH
 """
 
+import hashlib
+import json
 import pathlib
 import shutil
 import subprocess
@@ -242,6 +244,94 @@ class TestReadUrlPairs(unittest.TestCase):
     def test_a_network_with_no_cid_is_rejected(self):
         with self.assertRaises(SystemExit):
             read_line(f"logos:logos.test: {LGX_URL}")
+
+    def test_a_leading_digest_is_recorded_and_not_a_source(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = pathlib.Path(tmpdir) / "urls.txt"
+            path.write_text(f"sha256:{'AB' * 32} {CID_URL} {LGX_URL}\n")
+            digests: dict = {}
+            pairs = index.read_url_pairs(path, digests)
+        self.assertEqual(pairs, [(LGX_URL, None, [CID_URL, LGX_URL])])
+        self.assertEqual(digests, {LGX_URL: "ab" * 32})
+
+    def test_a_digest_is_ignored_without_a_digests_map(self):
+        self.assertEqual(read_line(f"sha256:{'0' * 64} {LGX_URL}"),
+                         [(LGX_URL, None, [LGX_URL])])
+
+    def test_a_malformed_digest_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            read_line(f"sha256:abc {LGX_URL}")
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"icon"
+PNG_SHA = hashlib.sha256(PNG).hexdigest()
+LGX_SHA = "1" * 64
+
+
+def cached_entry(icon: bool = True, manifest_icon: str | None = "icon.png") -> dict:
+    manifest = {"name": "demo_module", "version": "1.0.0"}
+    if manifest_icon:
+        manifest["icon"] = manifest_icon
+    entry = {"releasedAt": "2026-01-01T00:00:00Z", "url": LGX_URL,
+             "sha256": LGX_SHA, "manifest": manifest}
+    if icon:
+        entry["icon"] = {"path": f"{PNG_SHA}.png", "sha256": PNG_SHA, "size": len(PNG)}
+    return entry
+
+
+class TestReuseCache(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self._tmp.name)
+        (self.dir / "prev").mkdir()
+        (self.dir / "prev" / f"{PNG_SHA}.png").write_bytes(PNG)
+        self.out = self.dir / "out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def cache(self, *entries: dict, schema: int = index.SCHEMA_VERSION):
+        prev = self.dir / "prev" / "index.json"
+        prev.write_text(json.dumps({"schemaVersion": schema, "packages": [
+            {"name": "demo_module", "versions": list(entries)}]}))
+        return index.ReuseCache(str(prev), self.dir)
+
+    def lookup(self, cache, digest: str | None = LGX_SHA, icons: bool = True):
+        return cache.lookup(LGX_URL, digest, self.dir,
+                            self.out if icons else None, "")
+
+    def test_matching_url_and_digest_reuses_the_entry_and_its_icon(self):
+        name, entry = self.lookup(self.cache(cached_entry()))
+        self.assertEqual(name, "demo_module")
+        self.assertEqual(entry["icon"]["sha256"], PNG_SHA)
+        self.assertEqual((self.out / f"{PNG_SHA}.png").read_bytes(), PNG)
+
+    def test_a_different_or_missing_digest_is_a_miss(self):
+        cache = self.cache(cached_entry())
+        self.assertIsNone(self.lookup(cache, digest="2" * 64))
+        self.assertIsNone(self.lookup(cache, digest=None))
+
+    def test_another_schema_version_disables_reuse(self):
+        cache = self.cache(cached_entry(), schema=index.SCHEMA_VERSION + 1)
+        self.assertIsNone(self.lookup(cache))
+
+    def test_an_icon_that_does_not_match_its_sha256_is_a_miss(self):
+        (self.dir / "prev" / f"{PNG_SHA}.png").write_bytes(b"tampered")
+        self.assertIsNone(self.lookup(self.cache(cached_entry())))
+
+    def test_no_icons_drops_the_icon(self):
+        _, entry = self.lookup(self.cache(cached_entry()), icons=False)
+        self.assertNotIn("icon", entry)
+
+    def test_a_non_png_icon_is_reused_without_a_sidecar(self):
+        other = dict(cached_entry(), url="https://example.com/other.lgx")
+        cache = self.cache(cached_entry(icon=False, manifest_icon="icon.svg"), other)
+        _, entry = self.lookup(cache)
+        self.assertNotIn("icon", entry)
+
+    def test_an_index_built_without_icons_is_a_miss_for_a_package_with_one(self):
+        self.assertIsNone(self.lookup(self.cache(cached_entry(icon=False))))
 
 
 if __name__ == "__main__":
